@@ -1046,6 +1046,18 @@ mod tests {
     extern "C" fn noop_dir(_: *mut c_void, _: *mut u8, _: usize) -> usize {
         0
     }
+    extern "C" fn noop_host_call(
+        _: *mut c_void,
+        _: *const u8,
+        _: usize,
+        _: *const u8,
+        _: usize,
+        _: *const u8,
+        _: usize,
+    ) -> companion_plugin_sdk::RawBuffer {
+        companion_plugin_sdk::RawBuffer::NULL
+    }
+    extern "C" fn noop_free_bridge_buffer(_: *mut c_void, _: companion_plugin_sdk::RawBuffer) {}
 
     /// A ctx whose host bridge is a no-op: emits and logs vanish, `data_dir()`
     /// is absent (the state under test carries its own temp dir).
@@ -1056,6 +1068,8 @@ mod tests {
             log: noop_log,
             data_dir: noop_dir,
             plugin_dir: noop_dir,
+            host_call: noop_host_call,
+            free_bridge_buffer: noop_free_bridge_buffer,
         })
     }
 

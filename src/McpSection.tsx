@@ -54,6 +54,86 @@ function kvMap(rows: KvRow[]): Record<string, string> {
   return out;
 }
 
+/** Frontend-registered tools (ctx.tools.register) from the host registry
+ * global — published in every window that runs the plugin host. */
+function frontendRegistryTools(): PluginToolInfo[] {
+  type HostGlobal = {
+    tools?: {
+      get?: () => Map<string, { name: string; description?: string; inputSchema?: unknown }>;
+    };
+  };
+  const host = (globalThis as { __companion_host__?: HostGlobal }).__companion_host__;
+  const map = host?.tools?.get?.();
+  if (!map) return [];
+  const out: PluginToolInfo[] = [];
+  for (const [qualified, tool] of map) {
+    const i = qualified.indexOf("__");
+    if (i <= 0) continue;
+    out.push({
+      pluginId: qualified.slice(0, i),
+      name: tool.name,
+      description: tool.description ?? "",
+      inputSchema: tool.inputSchema ?? {},
+    });
+  }
+  return out;
+}
+
+/**
+ * The host-wide disabled-tools set, keyed by qualified name
+ * (`{pluginId}__{toolName}` — for MCP server tools `mcp__{server}__{tool}`).
+ * Disabled tools are hidden from the model's tool list and rejected on
+ * dispatch; the host broadcasts `tools-disabled-changed` on every toggle.
+ */
+function useDisabledTools() {
+  const [disabled, setDisabled] = useState<Set<string>>(new Set());
+
+  const refreshDisabled = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const list = await tauriInvoke<string[]>("plugin_list_disabled_tools");
+      setDisabled(new Set(list));
+    } catch (e) {
+      // Older host without the feature: everything stays enabled.
+      console.warn("[mcp] disabled tools unavailable:", e);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshDisabled();
+    const off = tauriListen("tools-disabled-changed", () => void refreshDisabled());
+    return () => {
+      void off.then((unlisten) => unlisten());
+    };
+  }, [refreshDisabled]);
+
+  const toggleToolDisabled = useCallback(
+    async (pluginId: string, name: string, enabled: boolean) => {
+      const key = `${pluginId}__${name}`;
+      // Optimistic; the broadcast refresh confirms (and corrects on failure).
+      setDisabled((prev) => {
+        const next = new Set(prev);
+        if (enabled) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+      try {
+        await tauriInvoke("plugin_set_tool_disabled", {
+          plugin_id: pluginId,
+          name,
+          disabled: !enabled,
+        });
+      } catch (e) {
+        console.warn("[mcp] set tool disabled failed:", e);
+        void refreshDisabled();
+      }
+    },
+    [refreshDisabled],
+  );
+
+  return { disabled, refreshDisabled, toggleToolDisabled };
+}
+
 function KeyValueEditor({ ui, rows, onChange, keyPlaceholder, valuePlaceholder }: {
   ui: PluginContext["ui"];
   rows: KvRow[];
@@ -117,7 +197,11 @@ function oauthMode(oauth: McpOAuthSetting | null | undefined): "auto" | "object"
  * event, so adding or enabling a plugin adds its tools here immediately;
  * the chat loop picks them up on its next message.
  */
-function DefaultToolsCard({ ui }: { ui: PluginContext["ui"] }) {
+function DefaultToolsCard({ ui, disabled, onToggleTool }: {
+  ui: PluginContext["ui"];
+  disabled: Set<string>;
+  onToggleTool: (pluginId: string, name: string, enabled: boolean) => void;
+}) {
   const { SectionCard } = ui;
   const [plugins, setPlugins] = useState<PluginInfoLite[]>([]);
   const [tools, setTools] = useState<PluginToolInfo[]>([]);
@@ -148,11 +232,22 @@ function DefaultToolsCard({ ui }: { ui: PluginContext["ui"] }) {
     };
   }, [refresh]);
 
+  // Merge frontend-registered tools (ctx.tools.register) with backend tools;
+  // the frontend wins on a name collision, matching chat's execMcpCall.
+  const merged: PluginToolInfo[] = [];
+  const seen = new Set<string>();
+  for (const t of [...frontendRegistryTools(), ...tools]) {
+    const key = `${t.pluginId}__${t.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(t);
+  }
   // ask_user lives in the chat plugin's frontend, not a backend tools()
   // list, so plugin_list_tools never carries it — add it when chat runs.
   const allTools: PluginToolInfo[] = plugins.some((p) => p.id === "chat" && p.enabled)
-    ? [ASK_USER_TOOL, ...tools]
-    : tools;
+    ? [ASK_USER_TOOL, ...merged]
+    : merged;
+  const isOff = (pluginId: string, name: string): boolean => disabled.has(`${pluginId}__${name}`);
   // Group by owning plugin, chat's ask_user under its own header.
   const groups = new Map<string, PluginToolInfo[]>();
   for (const t of allTools) {
@@ -164,7 +259,10 @@ function DefaultToolsCard({ ui }: { ui: PluginContext["ui"] }) {
     id === "builtin" ? "Chat (built-in)" : plugins.find((p) => p.id === id)?.name ?? id;
 
   return (
-    <SectionCard title="Default Tools" badge={`${allTools.length} tools`}>
+    <SectionCard
+      title="Default Tools"
+      badge={`${allTools.filter((t) => !isOff(t.pluginId, t.name)).length}/${allTools.length} on`}
+    >
       {allTools.length === 0 ? (
         <div style={{ fontSize: 12, opacity: 0.6 }}>
           No default tools yet. Enable a plugin that provides tools (e.g. Alarms or Calendar).
@@ -176,22 +274,35 @@ function DefaultToolsCard({ ui }: { ui: PluginContext["ui"] }) {
               <div className="item-meta" style={{ marginBottom: 4, opacity: 0.7 }}>
                 {pluginName(pluginId)} ({pluginId})
               </div>
-              {list.map((t) => (
-                <div key={`${pluginId}__${t.name}`} className="item-row">
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="item-title">{pluginId === "builtin" ? t.name : `${pluginId}__${t.name}`}</div>
-                    <div className="item-meta">
-                      {t.description ? t.description.slice(0, 160) : ""}
+              {list.map((t) => {
+                const off = isOff(pluginId, t.name);
+                return (
+                  <div key={`${pluginId}__${t.name}`} className={`item-row${off ? " item-row-dim" : ""}`}>
+                    <label
+                      title={off ? "Show this tool to the model" : "Hide this tool from the model"}
+                      style={{ display: "flex", alignItems: "center", cursor: "pointer", flexShrink: 0 }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!off}
+                        onChange={(e) => onToggleTool(pluginId, t.name, e.target.checked)}
+                      />
+                    </label>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="item-title">{pluginId === "builtin" ? t.name : `${pluginId}__${t.name}`}</div>
+                      <div className="item-meta">
+                        {t.description ? t.description.slice(0, 160) : ""}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ))}
         </div>
       )}
       <div style={{ fontSize: 12, opacity: 0.6 }}>
-        These tools are always offered to the avatar. External MCP servers below add more.
+        Uncheck a tool to hide it from the model. External MCP servers below add more.
       </div>
     </SectionCard>
   );
@@ -201,6 +312,7 @@ export function McpSection({ ctx }: { ctx: PluginContext }) {
   const { ui } = ctx;
   const { SectionCard, FormField, ConfirmModal, Button, TextInput, Select } = ui;
   const { servers, status, tools, error, setError, refresh, refreshTools, api } = useMcpServers(ctx);
+  const { disabled, toggleToolDisabled } = useDisabledTools();
 
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -411,7 +523,7 @@ export function McpSection({ ctx }: { ctx: PluginContext }) {
 
   return (
     <>
-      <DefaultToolsCard ui={ui} />
+      <DefaultToolsCard ui={ui} disabled={disabled} onToggleTool={toggleToolDisabled} />
       <SectionCard
         title="MCP Servers"
         badge={`${servers.filter((s) => s.enabled).length}/${servers.length} enabled`}
@@ -565,16 +677,30 @@ export function McpSection({ ctx }: { ctx: PluginContext }) {
         )}
       </SectionCard>
 
-      <SectionCard title="MCP Tools" badge={`${tools.length} tools`}>
+      <SectionCard
+        title="MCP Tools"
+        badge={`${tools.filter((t) => !disabled.has(`mcp__${t.server_id}__${t.name}`)).length}/${tools.length} on`}
+      >
         {tools.length === 0 ? (
           <div style={{ fontSize: 12, opacity: 0.6 }}>No tools discovered. Enable a server above.</div>
         ) : (
           <div style={{ marginBottom: 10 }}>
             {tools.map((t) => {
               const key = `${t.server_id}__${t.name}`;
+              const hidden = disabled.has(`mcp__${t.server_id}__${t.name}`);
               return (
-                <div key={key} className="item-row" style={{ display: "block" }}>
+                <div key={key} className={`item-row${hidden ? " item-row-dim" : ""}`} style={{ display: "block" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <label
+                      title={hidden ? "Show this tool to the model" : "Hide this tool from the model"}
+                      style={{ display: "flex", alignItems: "center", cursor: "pointer", flexShrink: 0 }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!hidden}
+                        onChange={(e) => toggleToolDisabled("mcp", `${t.server_id}__${t.name}`, e.target.checked)}
+                      />
+                    </label>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="item-title">{t.name}</div>
                       <div className="item-meta">
