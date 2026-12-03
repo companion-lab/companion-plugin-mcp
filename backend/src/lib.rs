@@ -769,11 +769,10 @@ async fn get_session(
 }
 
 async fn drop_session(state: &Mcp, id: &str) {
-    if let Some(handle) = state.sessions.lock().await.remove(id) {
-        tokio::spawn(async move {
-            let mut sess = handle.lock().await;
-            let _ = sess.service.close().await;
-        });
+    let handle = { state.sessions.lock().await.remove(id) };
+    if let Some(handle) = handle {
+        let mut sess = handle.lock().await;
+        let _ = sess.service.close().await;
     }
 }
 
@@ -1347,4 +1346,39 @@ mod tests {
         assert!(t.starts_with(&"y".repeat(MAX_OUTPUT_CHARS)));
         assert!(t.contains("[truncated 5 chars]"), "{t}");
     }
+    #[cfg(unix)]
+    fn stdio_config(dir: &std::path::Path) -> McpServerConfig {
+        let mut cfg = server("fixture", true);
+        cfg.command = "python3".into();
+        cfg.args = vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stdio_server.py").into(), dir.to_string_lossy().to_string()];
+        cfg.cwd = dir.to_string_lossy().to_string();
+        cfg.require_approval = false;
+        cfg
+    }
+
+    #[cfg(unix)]
+    fn fixture_alive(dir: &std::path::Path) -> bool {
+        let pid = fs::read_to_string(dir.join("pid")).unwrap();
+        std::process::Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_stop_waits_until_owned_child_is_reaped() {
+        let dir = temp_dir("stop-reap");
+        let mut cfg = stdio_config(&dir);
+        cfg.env.insert("FIXTURE_EXIT_DELAY".into(), "4".into());
+        let (rt, mcp) = test_mcp(dir.clone());
+        rt.block_on(async {
+            list_tools_live(&mcp, &cfg).await.unwrap();
+            assert!(fixture_alive(&dir), "owned PID must be observable before shutdown");
+            drop_session(&mcp, "fixture").await;
+            let alive = fixture_alive(&dir);
+            // Old detached cleanup is allowed to reap before a failed test
+            // unwinds its runtime. Only the exact owned PID is inspected.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert!(!alive, "stop returned before child cleanup");
+        });
+    }
+
 }
