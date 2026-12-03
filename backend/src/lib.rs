@@ -604,7 +604,11 @@ fn truncate(s: &str) -> String {
     if s.len() <= MAX_OUTPUT_CHARS {
         return s.to_string();
     }
-    format!("{}…[truncated {} chars]", &s[..MAX_OUTPUT_CHARS], s.len() - MAX_OUTPUT_CHARS)
+    let mut end = MAX_OUTPUT_CHARS;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated {} chars]", &s[..end], s[end..].chars().count())
 }
 
 fn parse_oauth_setting(v: serde_json::Value) -> Result<McpOAuthSetting, String> {
@@ -1345,6 +1349,17 @@ mod tests {
         let t = truncate(&long);
         assert!(t.starts_with(&"y".repeat(MAX_OUTPUT_CHARS)));
         assert!(t.contains("[truncated 5 chars]"), "{t}");
+    }
+    #[test]
+    fn truncate_keeps_utf8_boundaries() {
+        for unit in ["я", "界", "🙂"] {
+            let text = format!("x{}", unit.repeat(MAX_OUTPUT_CHARS));
+            let end = (0..=MAX_OUTPUT_CHARS).rev().find(|&n| text.is_char_boundary(n)).unwrap();
+            let omitted = text[end..].chars().count();
+            assert_eq!(truncate(&text), format!("{}…[truncated {} chars]", &text[..end], omitted));
+            assert!(end <= MAX_OUTPUT_CHARS);
+            assert_eq!(truncate(unit), unit);
+        }
     }
     #[cfg(unix)]
     fn stdio_config(dir: &std::path::Path) -> McpServerConfig {
