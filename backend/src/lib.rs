@@ -20,7 +20,6 @@
 use companion_plugin_sdk::{export_plugin, Plugin, PluginCtx, ToolDef};
 use rmcp::model::{CallToolRequestParams, JsonObject};
 use rmcp::service::RunningService;
-use rmcp::transport::TokioChildProcess;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
@@ -130,17 +129,47 @@ pub struct Mcp {
     tools: Mutex<HashMap<String, Vec<McpToolInfo>>>,
     errors: Mutex<HashMap<String, String>>,
     sessions: TokioMutex<HashMap<String, Arc<TokioMutex<McpClient>>>>,
+    // Includes children still in initialize, before session admission.
+    children: OwnedChildren,
     /// Handle onto the runtime owned by `McpPlugin` (kept alive there).
     rt: tokio::runtime::Handle,
     data_dir: PathBuf,
     stop: Arc<AtomicBool>,
 }
 
-/// One live rmcp client session. `RunningService` owns the background
-/// transport task; dropping it closes the child / HTTP session.
+type OwnedChildren = Arc<TokioMutex<HashMap<u32, Arc<TokioMutex<tokio::process::Child>>>>>;
+
+struct OwnedChild {
+    pid: u32,
+    process: Arc<TokioMutex<tokio::process::Child>>,
+    registry: OwnedChildren,
+}
+
+impl OwnedChild {
+    async fn close(&self) -> Result<(), String> {
+        let mut process = self.process.lock().await;
+        // Same three-second graceful-exit allowance as rmcp's child transport.
+        // Kill/reap uses the original Child handle, never a possibly reused PID.
+        let result = match tokio::time::timeout(Duration::from_secs(3), process.wait()).await {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => process.kill().await,
+        };
+        if result.is_ok() {
+            let mut registry = self.registry.lock().await;
+            if registry.get(&self.pid).is_some_and(|process| Arc::ptr_eq(process, &self.process)) {
+                registry.remove(&self.pid);
+            }
+        }
+        result.map_err(|e| format!("owned child cleanup: {e}"))
+    }
+}
+
+/// rmcp owns protocol I/O; the plugin retains the OS child until awaited reap,
+/// including initialization failure and destruction of the plugin runtime.
 struct McpClient {
     service: RunningService<RoleClient, ()>,
     timeout: Duration,
+    child: Option<OwnedChild>,
 }
 
 impl Mcp {
@@ -628,7 +657,12 @@ fn parse_oauth_setting(v: serde_json::Value) -> Result<McpOAuthSetting, String> 
 impl McpClient {
     /// Spawn the transport and let rmcp run `initialize` +
     /// `notifications/initialized` for us.
+    #[cfg(test)]
     async fn connect(cfg: &McpServerConfig) -> Result<Self, String> {
+        Self::connect_owned(cfg, Arc::new(TokioMutex::new(HashMap::new())), &AtomicBool::new(false)).await
+    }
+
+    async fn connect_owned(cfg: &McpServerConfig, registry: OwnedChildren, stop: &AtomicBool) -> Result<Self, String> {
         let timeout = server_timeout(cfg);
         match cfg.transport {
             McpTransport::Stdio => {
@@ -643,22 +677,30 @@ impl McpClient {
                 for (k, v) in &cfg.env {
                     cmd.env(k, v);
                 }
-                let (transport, stderr) = TokioChildProcess::builder(cmd)
-                    .spawn()
-                    .map_err(|e| format!("spawn {}: {e}", cfg.command))?;
-                if let Some(stderr) = stderr {
-                    let id = cfg.id.clone();
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncBufReadExt, BufReader};
-                        let mut lines = BufReader::new(stderr).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            eprintln!("[mcp {id}] stderr: {line}");
-                        }
-                    });
-                }
-                let service = ().serve(transport).await
-                    .map_err(|e| format!("connect {}: {e}", cfg.name))?;
-                Ok(Self { service, timeout })
+                cmd.stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::inherit());
+                // Serialize spawn/admission with shutdown's registry drain.
+                let mut children = registry.lock().await;
+                if stop.load(Ordering::Acquire) { return Err("MCP is shutting down".into()); }
+                let mut process = cmd.spawn().map_err(|e| format!("spawn {}: {e}", cfg.command))?;
+                let pid = process.id().ok_or("spawned child has no process ID")?;
+                let stdin = process.stdin.take().ok_or("spawned child has no stdin")?;
+                let stdout = process.stdout.take().ok_or("spawned child has no stdout")?;
+                let process = Arc::new(TokioMutex::new(process));
+                children.insert(pid, process.clone());
+                drop(children);
+                let child = OwnedChild { pid, process, registry };
+                // Use rmcp's standard async I/O transport. Child lifetime stays
+                // in the registry even if this future is cancelled in initialize.
+                let service = match ().serve((stdout, stdin)).await {
+                    Ok(service) => service,
+                    Err(error) => {
+                        child.close().await?;
+                        return Err(format!("connect {}: {error}", cfg.name));
+                    }
+                };
+                Ok(Self { service, timeout, child: Some(child) })
             }
             McpTransport::Http => {
                 if cfg.url.trim().is_empty() {
@@ -683,9 +725,15 @@ impl McpClient {
                 let transport = StreamableHttpClientTransport::from_config(config);
                 let service = ().serve(transport).await
                     .map_err(|e| format!("connect {}: {e}", cfg.name))?;
-                Ok(Self { service, timeout })
+                Ok(Self { service, timeout, child: None })
             }
         }
+    }
+
+    async fn close(&mut self) -> Result<(), String> {
+        let result = self.service.close().await.map(|_| ()).map_err(|e| e.to_string());
+        if let Some(child) = self.child.as_ref() { child.close().await?; }
+        result
     }
 
     fn is_alive(&self) -> bool {
@@ -752,7 +800,7 @@ async fn get_session(
         invalidate_session(state, &cfg.id, &handle).await;
     }
     if state.stop.load(Ordering::Acquire) { return Err("MCP is shutting down".into()); }
-    let fresh = Arc::new(TokioMutex::new(McpClient::connect(cfg).await?));
+    let fresh = Arc::new(TokioMutex::new(McpClient::connect_owned(cfg, state.children.clone(), &state.stop).await?));
     let selected = {
         let mut sessions = state.sessions.lock().await;
         let existing = sessions.get(&cfg.id).cloned();
@@ -767,7 +815,7 @@ async fn get_session(
     };
     if selected.as_ref().map_or(true, |handle| !Arc::ptr_eq(handle, &fresh)) {
         // Do not leave an unused connection to detached drop cleanup.
-        let _ = fresh.lock().await.service.close().await;
+        let _ = fresh.lock().await.close().await;
     }
     let handle = selected.ok_or("MCP is shutting down")?;
     eprintln!("[mcp] {} session ready (rmcp)", cfg.id);
@@ -778,7 +826,7 @@ async fn drop_session(state: &Mcp, id: &str) {
     let handle = { state.sessions.lock().await.remove(id) };
     if let Some(handle) = handle {
         let mut sess = handle.lock().await;
-        let _ = sess.service.close().await;
+        let _ = sess.close().await;
     }
 }
 
@@ -790,7 +838,7 @@ async fn invalidate_session(state: &Mcp, id: &str, expected: &Arc<TokioMutex<Mcp
         }
     }
     // Only the failing instance is closed, even if a newer one replaced it.
-    let _ = expected.lock().await.service.close().await;
+    let _ = expected.lock().await.close().await;
 }
 
 // ─── Shared ops (rmcp-backed, ported verbatim from mcp.rs) ───
@@ -975,6 +1023,7 @@ impl Plugin for McpPlugin {
             tools: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
             sessions: TokioMutex::new(HashMap::new()),
+            children: Arc::new(TokioMutex::new(HashMap::new())),
             rt: rt.handle().clone(),
             data_dir,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1027,7 +1076,16 @@ impl Plugin for McpPlugin {
                 let mut sessions = mcp.sessions.lock().await;
                 for (_, handle) in sessions.drain() {
                     let mut sess = handle.lock().await;
-                    let _ = sess.service.close().await;
+                    let _ = sess.close().await;
+                }
+                drop(sessions);
+                // A background initialize may not have reached sessions yet.
+                // Stop is already set; a concurrent spawn either registered
+                // before this drain, or is rejected under the same lock.
+                let children = { std::mem::take(&mut *mcp.children.lock().await) };
+                for (pid, process) in children {
+                    let child = OwnedChild { pid, process, registry: mcp.children.clone() };
+                    if let Err(error) = child.close().await { eprintln!("[mcp] shutdown: {error}"); }
                 }
             });
         }
@@ -1092,6 +1150,7 @@ mod tests {
             tools: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
             sessions: TokioMutex::new(HashMap::new()),
+            children: Arc::new(TokioMutex::new(HashMap::new())),
             rt: rt.handle().clone(),
             data_dir: dir,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1444,8 +1503,8 @@ mod tests {
             mcp.sessions.lock().await.insert("fixture".into(), newer.clone());
             invalidate_session(&mcp, "fixture", &old).await;
             let preserved = mcp.sessions.lock().await.get("fixture").is_some_and(|handle| Arc::ptr_eq(handle, &newer));
-            old.lock().await.service.close().await.unwrap();
-            let _ = newer.lock().await.service.close().await;
+            old.lock().await.close().await.unwrap();
+            let _ = newer.lock().await.close().await;
             assert!(preserved, "old failure removed the replacement session");
         });
     }
@@ -1482,6 +1541,76 @@ mod tests {
             assert!(rejected, "in-flight probe installed session after shutdown");
             assert!(!fixture_alive(&dir));
         });
+    }
+
+
+    #[cfg(unix)]
+    fn assert_actual_runtime_drop(initial: bool) {
+        {
+            let dir = temp_dir(if initial { "runtime-initial" } else { "runtime-reprobe" });
+            let mut cfg = stdio_config(&dir);
+            cfg.env.insert("FIXTURE_WAIT_INIT".into(), "1".into());
+            let (rt, mcp) = test_mcp(temp_dir("runtime-owner"));
+            mcp.configs.lock().unwrap().push(cfg.clone());
+            if initial { mcp.spawn_initial_probe(); }
+            else { mcp.spawn_reprobe(cfg.id.clone()); }
+            rt.block_on(wait_ready(&dir));
+            assert!(fixture_alive(&dir), "owned initializing child must be observable");
+            let weak = Arc::downgrade(&mcp);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut plugin = McpPlugin { inner: Some(mcp), ctx: Some(test_ctx()), rt: Some(rt) };
+                let started = std::time::Instant::now();
+                plugin.shutdown();
+                let state = plugin.inner.as_ref().unwrap();
+                let rejected = plugin.rt.as_ref().unwrap().block_on(get_session(state, &cfg)).is_err();
+                let empty = plugin.rt.as_ref().unwrap().block_on(async { state.sessions.lock().await.is_empty() });
+                // No release-init and no await of the probe future: destruction
+                // must cancel the actual background task and own its transport.
+                let children_empty = plugin.rt.as_ref().unwrap().block_on(async { state.children.lock().await.is_empty() });
+                drop(plugin);
+                let _ = tx.send((started.elapsed(), rejected, empty, children_empty));
+            });
+            let result = rx.recv_timeout(Duration::from_secs(6));
+            let heartbeat_before = fs::read_to_string(dir.join("init-heartbeat")).unwrap();
+            let until = std::time::Instant::now() + Duration::from_millis(500);
+            while fixture_alive(&dir) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let leaked_at_boundary = fixture_alive(&dir);
+            let heartbeat_after = fs::read_to_string(dir.join("init-heartbeat")).unwrap();
+            let still_executing = heartbeat_before != heartbeat_after;
+            let state_released = weak.upgrade().is_none();
+            // Failure cleanup uses only the fixture's existing five-second
+            // initialize safety exit. No kill, forced unload or task release
+            // is used to turn the measured boundary into a PASS.
+            if leaked_at_boundary || result.is_err() {
+                let cleanup_until = std::time::Instant::now() + Duration::from_secs(6);
+                while fixture_alive(&dir) && std::time::Instant::now() < cleanup_until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if worker.is_finished() { worker.join().unwrap(); }
+            else { panic!("shutdown worker did not finish within bounded fixture cleanup"); }
+            let (elapsed, rejected, empty, children_empty) = result.expect("actual shutdown/runtime drop exceeded six seconds");
+            eprintln!("actual runtime destruction initial={initial}: {elapsed:?}, admission_rejected={rejected}, map_empty={empty}, child_alive_at_500ms={leaked_at_boundary}, heartbeat_after_drop_advanced={still_executing}, child_registry_empty={children_empty}, state_released={state_released}");
+            assert!(rejected && empty, "shutdown admitted a new session");
+            assert!(children_empty, "shutdown retained owned child entries");
+            assert!(!dir.join("calls").exists(), "initialize-only test dispatched a tool");
+            assert!(state_released, "probe retained plugin state after runtime destruction");
+            assert!(!leaked_at_boundary, "owned initializing child survived runtime destruction boundary");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn actual_plugin_runtime_drop_during_reprobe_initialize_reaps_child() {
+        assert_actual_runtime_drop(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_plugin_runtime_drop_during_initial_probe_initialize_reaps_child() {
+        assert_actual_runtime_drop(true);
     }
 
 }
