@@ -560,7 +560,10 @@ impl Mcp {
 
 /// Probe a single server and refresh the tools/errors caches. Never emits.
 async fn probe_one(state: &Mcp, cfg: &McpServerConfig) {
-    match list_tools_live(state, cfg).await {
+    if state.stop.load(Ordering::Acquire) { return; }
+    let result = list_tools_live(state, cfg).await;
+    if state.stop.load(Ordering::Acquire) { return; }
+    match result {
         Ok(tools) => {
             if let Ok(mut inner) = state.tools.lock() {
                 inner.insert(cfg.id.clone(), tools);
@@ -740,35 +743,34 @@ async fn get_session(
     state: &Mcp,
     cfg: &McpServerConfig,
 ) -> Result<Arc<TokioMutex<McpClient>>, String> {
-    // Fast path: existing live session.
-    {
-        let sessions = state.sessions.lock().await;
-        if let Some(handle) = sessions.get(&cfg.id) {
-            let alive = { handle.lock().await.is_alive() };
-            if alive {
-                return Ok(handle.clone());
-            }
-        }
+    if state.stop.load(Ordering::Acquire) { return Err("MCP is shutting down".into()); }
+    let cached = { state.sessions.lock().await.get(&cfg.id).cloned() };
+    if let Some(handle) = cached {
+        let alive = { handle.lock().await.is_alive() };
+        if alive && !state.stop.load(Ordering::Acquire) { return Ok(handle); }
+        // A concurrent replacement must survive an old failed/dead handle.
+        invalidate_session(state, &cfg.id, &handle).await;
     }
-    // Remove dead entry, then connect outside the map lock.
-    {
+    if state.stop.load(Ordering::Acquire) { return Err("MCP is shutting down".into()); }
+    let fresh = Arc::new(TokioMutex::new(McpClient::connect(cfg).await?));
+    let selected = {
         let mut sessions = state.sessions.lock().await;
-        sessions.remove(&cfg.id);
-    }
-    let fresh = McpClient::connect(cfg).await?;
-    let handle = Arc::new(TokioMutex::new(fresh));
-    {
-        let mut sessions = state.sessions.lock().await;
-        // Another task may have beaten us; prefer the existing live one.
-        if let Some(existing) = sessions.get(&cfg.id) {
-            let alive = { existing.lock().await.is_alive() };
-            if alive {
-                return Ok(existing.clone());
-            }
+        let existing = sessions.get(&cfg.id).cloned();
+        let live = if let Some(ref handle) = existing { handle.lock().await.is_alive() } else { false };
+        // Synchronize admission under the same map lock shutdown drains.
+        if state.stop.load(Ordering::Acquire) { None }
+        else if live { existing }
+        else {
+            sessions.insert(cfg.id.clone(), fresh.clone());
+            Some(fresh.clone())
         }
-        sessions.insert(cfg.id.clone(), handle.clone());
+    };
+    if selected.as_ref().map_or(true, |handle| !Arc::ptr_eq(handle, &fresh)) {
+        // Do not leave an unused connection to detached drop cleanup.
+        let _ = fresh.lock().await.service.close().await;
     }
-    eprintln!("[mcp] {} session started (rmcp)", cfg.id);
+    let handle = selected.ok_or("MCP is shutting down")?;
+    eprintln!("[mcp] {} session ready (rmcp)", cfg.id);
     Ok(handle)
 }
 
@@ -780,8 +782,15 @@ async fn drop_session(state: &Mcp, id: &str) {
     }
 }
 
-async fn invalidate_session(state: &Mcp, id: &str) {
-    drop_session(state, id).await;
+async fn invalidate_session(state: &Mcp, id: &str, expected: &Arc<TokioMutex<McpClient>>) {
+    {
+        let mut sessions = state.sessions.lock().await;
+        if sessions.get(id).is_some_and(|handle| Arc::ptr_eq(handle, expected)) {
+            sessions.remove(id);
+        }
+    }
+    // Only the failing instance is closed, even if a newer one replaced it.
+    let _ = expected.lock().await.service.close().await;
 }
 
 // ─── Shared ops (rmcp-backed, ported verbatim from mcp.rs) ───
@@ -792,7 +801,7 @@ async fn list_tools_live(state: &Mcp, cfg: &McpServerConfig) -> Result<Vec<McpTo
     let result = sess.list_tools(&cfg.id).await;
     if result.is_err() {
         drop(sess);
-        invalidate_session(state, &cfg.id).await;
+        invalidate_session(state, &cfg.id, &handle).await;
     }
     result
 }
@@ -808,7 +817,7 @@ async fn call_tool_live(
     let result = sess.call_tool(tool, args).await;
     if result.is_err() {
         drop(sess);
-        invalidate_session(state, &cfg.id).await;
+        invalidate_session(state, &cfg.id, &handle).await;
     }
     result
 }
@@ -1010,7 +1019,7 @@ impl Plugin for McpPlugin {
         let Some(mcp) = self.inner.as_ref() else {
             return;
         };
-        mcp.stop.store(true, Ordering::Relaxed);
+        mcp.stop.store(true, Ordering::Release);
         if let Some(rt) = self.rt.as_ref() {
             // Close every live session inline so the rmcp transports shut
             // down while the runtime still exists.
@@ -1378,6 +1387,33 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn wait_ready(dir: &std::path::Path) {
+        for _ in 0..300 {
+            if dir.join("init-ready").exists() { return; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("synthetic initialize barrier not reached");
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_tool_timeout_closes_owned_child() {
+        let dir = temp_dir("timeout");
+        let mut cfg = stdio_config(&dir);
+        cfg.timeout_ms = Some(250);
+        let (rt, mcp) = test_mcp(dir.clone());
+        rt.block_on(async {
+            list_tools_live(&mcp, &cfg).await.unwrap();
+            assert!(fixture_alive(&dir));
+            let result = call_tool_live(&mcp, &cfg, "read", json!({"mode":"slow"})).await;
+            assert!(result.is_err());
+            assert!(!fixture_alive(&dir), "timeout must await invalidated session close");
+        });
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().lines().count(), 1);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn stdio_stop_waits_until_owned_child_is_reaped() {
         let dir = temp_dir("stop-reap");
@@ -1393,6 +1429,58 @@ mod tests {
             // unwinds its runtime. Only the exact owned PID is inspected.
             tokio::time::sleep(Duration::from_secs(4)).await;
             assert!(!alive, "stop returned before child cleanup");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_session_failure_cannot_remove_new_replacement() {
+        let old_dir = temp_dir("old-session");
+        let new_dir = temp_dir("replacement");
+        let (rt, mcp) = test_mcp(temp_dir("identity-state"));
+        rt.block_on(async {
+            let old = Arc::new(TokioMutex::new(McpClient::connect(&stdio_config(&old_dir)).await.unwrap()));
+            let newer = Arc::new(TokioMutex::new(McpClient::connect(&stdio_config(&new_dir)).await.unwrap()));
+            mcp.sessions.lock().await.insert("fixture".into(), newer.clone());
+            invalidate_session(&mcp, "fixture", &old).await;
+            let preserved = mcp.sessions.lock().await.get("fixture").is_some_and(|handle| Arc::ptr_eq(handle, &newer));
+            old.lock().await.service.close().await.unwrap();
+            let _ = newer.lock().await.service.close().await;
+            assert!(preserved, "old failure removed the replacement session");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_rejects_new_connection() {
+        let dir = temp_dir("stopped-new");
+        let (rt, mcp) = test_mcp(temp_dir("stopped-state"));
+        mcp.stop.store(true, Ordering::SeqCst);
+        rt.block_on(async {
+            let rejected = get_session(&mcp, &stdio_config(&dir)).await.is_err();
+            drop_session(&mcp, "fixture").await;
+            assert!(rejected, "new connection admitted after shutdown");
+            assert!(!dir.join("pid").exists(), "shutdown started a new child");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_probe_cannot_install_session_after_shutdown() {
+        let dir = temp_dir("stopped-probe");
+        let mut cfg = stdio_config(&dir);
+        cfg.env.insert("FIXTURE_WAIT_INIT".into(), "1".into());
+        let (rt, mcp) = test_mcp(temp_dir("probe-state"));
+        rt.block_on(async {
+            let state = mcp.clone();
+            let connecting = tokio::spawn(async move { get_session(&state, &cfg).await });
+            wait_ready(&dir).await;
+            mcp.stop.store(true, Ordering::SeqCst);
+            fs::write(dir.join("release-init"), "release").unwrap();
+            let rejected = connecting.await.unwrap().is_err();
+            drop_session(&mcp, "fixture").await;
+            assert!(rejected, "in-flight probe installed session after shutdown");
+            assert!(!fixture_alive(&dir));
         });
     }
 
