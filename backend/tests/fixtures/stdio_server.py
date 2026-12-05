@@ -18,9 +18,11 @@ for line in sys.stdin:
     method = request.get("method")
     if method == "initialize":
         if os.environ.get("FIXTURE_WAIT_INIT") == "1":
+            (root / "init-heartbeat").write_text(str(time.monotonic()))
             (root / "init-ready").write_text("ready")
             until = time.monotonic() + 5
             while not (root / "release-init").exists():
+                (root / "init-heartbeat").write_text(str(time.monotonic()))
                 if time.monotonic() >= until:
                     sys.exit(0)
                 time.sleep(0.01)
