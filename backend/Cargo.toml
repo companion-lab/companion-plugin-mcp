@@ -1,6 +1,6 @@
 [package]
 name = "mcp-backend"
-version = "0.8.0"
+version = "0.8.1"
 description = "MCP feature plugin backend for companion-tauri"
 authors = ["Companion Lab"]
 license = "MIT"
