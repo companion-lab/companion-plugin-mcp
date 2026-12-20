@@ -671,6 +671,13 @@ impl McpClient {
                 }
                 let mut cmd = tokio::process::Command::new(&cfg.command);
                 cmd.args(&cfg.args);
+                #[cfg(target_os = "windows")]
+                {
+                    // Prevent stdio MCP child processes from opening a console
+                    // window when the host runs with windows_subsystem = "windows".
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
                 if !cfg.cwd.trim().is_empty() {
                     cmd.current_dir(cfg.cwd.trim());
                 }
